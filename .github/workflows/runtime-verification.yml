@@ -1,0 +1,78 @@
+name: Isolated runtime verification
+on:
+  push:
+    branches: [codex/verify-devops-challenge]
+permissions:
+  contents: read
+jobs:
+  runtime:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: hashicorp/setup-terraform@v3
+        with:
+          terraform_version: '1.12.0'
+          terraform_wrapper: false
+      - name: Terraform validation, offline plan and state regression
+        working-directory: intern-task-terraform/terraform
+        env:
+          AWS_ACCESS_KEY_ID: fake
+          AWS_SECRET_ACCESS_KEY: fake
+          AWS_DEFAULT_REGION: us-east-1
+        run: |
+          terraform fmt -check -recursive
+          terraform init -backend=false -input=false -lockfile=readonly
+          terraform validate
+          terraform plan -input=false -var='ssh_cidr=203.0.113.10/32' -out=/tmp/app.tfplan
+          terraform show -json /tmp/app.tfplan > /tmp/plan.json
+          terraform test -verbose
+          python3 - <<'PY'
+          import json, pathlib, base64
+          p=json.load(open('/tmp/plan.json'))
+          r=next(r for r in p['planned_values']['root_module']['resources'] if r['address']=='aws_instance.app')
+          s=r['values']['user_data']
+          pathlib.Path('/tmp/bootstrap.sh').write_text(s)
+          assert len(s.encode()) < 16384
+          for f in ['Dockerfile', 'app/app.py']:
+              assert base64.b64encode(pathlib.Path('../../intern-task-app',f).read_bytes()).decode() in s
+          print('Bootstrap embeds exact source and is within EC2 user-data size limit')
+          PY
+          bash -n /tmp/bootstrap.sh
+      - name: Build and deploy in kind
+        run: |
+          docker build -t intern-task-app:local intern-task-app
+          curl -fsSL https://kind.sigs.k8s.io/dl/v0.27.0/kind-linux-amd64 -o /tmp/kind
+          chmod +x /tmp/kind
+          /tmp/kind create cluster --name intern-task
+          /tmp/kind load docker-image intern-task-app:local --name intern-task
+          kubectl apply -f intern-task-app/k8s/
+          kubectl rollout status deployment/intern-task-app --timeout=120s
+          kubectl port-forward svc/intern-task-app 8080:80 > /tmp/forward.log 2>&1 &
+          forward=$!
+          trap 'kill "$forward" 2>/dev/null || true' EXIT
+          for i in $(seq 1 30); do
+            if curl -fsS localhost:8080/healthz > /tmp/health; then break; fi
+            sleep 1
+          done
+          test "$(cat /tmp/health)" = ok
+          test "$(curl -fsS localhost:8080/)" = 'hello from intern-task'
+          test "$(kubectl exec deploy/intern-task-app -- id -u)" = 10001
+          kubectl get pods -o wide
+      - name: Prove readiness and liveness detect a stalled server
+        run: |
+          pod=$(kubectl get pod -l app=intern-task-app -o jsonpath='{.items[0].metadata.name}')
+          kubectl exec "$pod" -- python -c 'import os,signal; os.kill(1,signal.SIGSTOP)'
+          kubectl wait --for=condition=Ready=false pod/"$pod" --timeout=60s
+          for i in $(seq 1 90); do
+            restarts=$(kubectl get pod "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')
+            if [ "$restarts" -gt 0 ]; then break; fi
+            sleep 2
+          done
+          test "$restarts" -gt 0
+          kubectl wait --for=condition=Ready pod/"$pod" --timeout=60s
+          kubectl exec "$pod" -- python -c 'import urllib.request; assert urllib.request.urlopen("http://localhost:5000/healthz").read() == b"ok\n"'
+          kubectl describe pod "$pod"
+      - name: Clean up isolated cluster
+        if: always()
+        run: test ! -x /tmp/kind || /tmp/kind delete cluster --name intern-task
