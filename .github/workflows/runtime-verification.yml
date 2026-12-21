@@ -22,18 +22,14 @@ jobs:
           AWS_DEFAULT_REGION: us-east-1
         run: |
           terraform fmt -check -recursive
-          terraform providers lock -platform=linux_amd64
-          cat .terraform.lock.hcl
           terraform init -backend=false -input=false -lockfile=readonly
           terraform validate
           terraform plan -input=false -var='ssh_cidr=203.0.113.10/32' -out=/tmp/app.tfplan
-          terraform show -json /tmp/app.tfplan > /tmp/plan.json
+          echo 'base64encode(local.user_data)' | terraform console -var='ssh_cidr=203.0.113.10/32' > /tmp/bootstrap.b64
           terraform test -verbose
           python3 - <<'PY'
           import json, pathlib, base64
-          p=json.load(open('/tmp/plan.json'))
-          r=next(r for r in p['planned_values']['root_module']['resources'] if r['address']=='aws_instance.app')
-          s=r['values']['user_data']
+          s=base64.b64decode(json.load(open('/tmp/bootstrap.b64'))).decode()
           pathlib.Path('/tmp/bootstrap.sh').write_text(s)
           assert len(s.encode()) < 16384
           for f in ['Dockerfile', 'app/app.py']:
