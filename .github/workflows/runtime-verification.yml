@@ -60,7 +60,11 @@ jobs:
       - name: Prove readiness and liveness detect a stalled server
         run: |
           pod=$(kubectl get pod -l app=intern-task-app -o jsonpath='{.items[0].metadata.name}')
-          kubectl exec "$pod" -- python -c 'import os,signal; os.kill(1,signal.SIGSTOP)'
+          # PID 1 ignores unhandled signals sent within its own PID namespace.
+          # Signal it from the node's ancestor namespace to actually freeze it.
+          cid=$(docker exec intern-task-control-plane crictl ps --name '^app$' -q)
+          pid=$(docker exec intern-task-control-plane crictl inspect "$cid" | python3 -c 'import json,sys; print(json.load(sys.stdin)["info"]["pid"])')
+          docker exec intern-task-control-plane kill -STOP "$pid"
           kubectl wait --for=condition=Ready=false pod/"$pod" --timeout=60s
           for i in $(seq 1 90); do
             restarts=$(kubectl get pod "$pod" -o jsonpath='{.status.containerStatuses[0].restartCount}')
